@@ -7,7 +7,9 @@ The stream follows the macOS default input device and heals itself:
   low-quality call mode all day (no pre-roll in that case).
 """
 import collections
+import contextlib
 import ctypes
+import os
 import ctypes.util
 import threading
 import time
@@ -49,7 +51,7 @@ def default_input_device():
 
 
 def _log(msg):
-    print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} [audio] {msg}")
+    print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} [audio] {msg}", flush=True)
 
 
 def is_bluetooth(device_id):
@@ -60,6 +62,7 @@ class Recorder:
     STALL_SECONDS = 2.0   # no callback for this long = stream is dead
     WATCH_INTERVAL = 1.0
     MAX_BACKOFF = 30.0    # cap between reopen attempts while the mic stays dead
+    HANG_SECONDS = 10.0   # a CoreAudio call stuck this long = deadlock -> restart the process
 
     def __init__(self, sample_rate=16000, channels=1, preroll_ms=500, blocksize=320):
         self.sample_rate = sample_rate
@@ -77,6 +80,7 @@ class Recorder:
         self._on_demand = False            # True for Bluetooth mics
         self._last_cb = 0.0
         self._closed = False
+        self._busy_since = None            # when the current CoreAudio call started
         self._failures = 0                 # consecutive stalled reopens (for backoff)
         self._next_retry = 0.0
         self._got_audio = False            # a callback arrived since the last open
@@ -93,9 +97,33 @@ class Recorder:
             else:
                 self._preroll.append(block)
 
+    # --- hang protection ---
+    @contextlib.contextmanager
+    def _audio_call(self):
+        """Mark a blocking CoreAudio call so the hang monitor can see it."""
+        outer = self._busy_since is None
+        if outer:
+            self._busy_since = time.monotonic()
+        try:
+            yield
+        finally:
+            if outer:
+                self._busy_since = None
+
+    def _hang_monitor(self):
+        """CoreAudio can deadlock inside stop/start after sleep or a device change, and the
+        stuck thread holds the recorder lock forever (hotkey stops responding). That can't be
+        undone in-process, so exit and let launchd (KeepAlive) start a fresh VoiceBud."""
+        while not self._closed:
+            time.sleep(2)
+            since = self._busy_since
+            if since is not None and time.monotonic() - since > self.HANG_SECONDS:
+                _log(f"CoreAudio call stuck for {self.HANG_SECONDS:.0f}s, restarting VoiceBud")
+                os._exit(75)
+
     # --- stream management ---
     def _close_stream(self):
-        with self._ctl:
+        with self._ctl, self._audio_call():
             if self._stream is not None:
                 try:
                     self._stream.abort()
@@ -108,7 +136,7 @@ class Recorder:
 
     def _open_stream(self):
         """(Re)open on the current default mic. Re-inits PortAudio so it sees device changes."""
-        with self._ctl:
+        with self._ctl, self._audio_call():
             self._close_stream()
             self._device_id = default_input_device()
             self._on_demand = is_bluetooth(self._device_id)
@@ -145,7 +173,7 @@ class Recorder:
         Repeated stalls back off (1s, 2s, 4s... up to MAX_BACKOFF) unless force=True,
         which is used when the user presses the hotkey.
         """
-        with self._ctl:
+        with self._ctl, self._audio_call():
             now = time.monotonic()
             dev = default_input_device()
             if dev != self._device_id:
@@ -185,6 +213,7 @@ class Recorder:
         if self._stream is None and not self._on_demand:
             self._open_stream()
         threading.Thread(target=self._watchdog, daemon=True).start()
+        threading.Thread(target=self._hang_monitor, daemon=True).start()
 
     # --- recording ---
     def start(self):

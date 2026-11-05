@@ -8,6 +8,7 @@ Setup (5 lines):
   python main.py
 """
 import os
+import queue
 import threading
 import time
 import wave
@@ -112,9 +113,19 @@ def main():
     rec.start_stream()
     overlay = Overlay(lambda: rec.level)
 
+    # Hotkey callbacks run on macOS's event-tap thread: they must return instantly, so the
+    # mic work happens on a worker. (A stuck CoreAudio call used to freeze the hotkey.)
+    jobs = queue.Queue()
+
+    def worker():
+        while True:
+            jobs.get()()
+
+    threading.Thread(target=worker, daemon=True).start()
+
     def on_press():
-        rec.start()
         AppHelper.callAfter(overlay.show)
+        jobs.put(rec.start)
 
     def process(audio):
         t0 = time.time()
@@ -128,10 +139,13 @@ def main():
         inject.inject(text, cfg["inject"])
         print(f'→ "{text}"  ({time.time() - t0:.2f}s)')
 
-    def on_release():
+    def finish():
         audio = rec.stop()
-        AppHelper.callAfter(overlay.hide)
         threading.Thread(target=process, args=(audio,), daemon=True).start()
+
+    def on_release():
+        AppHelper.callAfter(overlay.hide)
+        jobs.put(finish)
 
     key = cfg["hotkey"]["key"]
     mode = cfg["hotkey"].get("mode", "hold")
