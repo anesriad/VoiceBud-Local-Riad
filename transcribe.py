@@ -46,11 +46,14 @@ class Transcriber:
                        for k, v in (cfg.get("replacements") or {}).items()]
         engine = cfg.get("engine", "faster-whisper")
         if engine == "mlx-whisper":
+            import mlx.core as mx
             import mlx_whisper  # Apple GPU path
+            self._mx = mx
             self._mlx = mlx_whisper
             self._model = None
             self._repo = cfg.get("model", "mlx-community/whisper-large-v3-turbo")
             self._mlx.transcribe(np.zeros(16000, dtype=np.float32), path_or_hf_repo=self._repo)  # load + warm up
+            mx.clear_cache()
             if self._prompt:
                 from mlx_whisper.tokenizer import get_tokenizer
                 n = len(get_tokenizer(multilingual=True, language="en").encode(" " + self._prompt))
@@ -80,6 +83,9 @@ class Transcriber:
                 )["text"].strip()
                 for chunk in speech_chunks(audio)
             ]
+            # MLX keeps freed GPU buffers cached for reuse; for a dictation app idle 99% of
+            # the time that cache only grows (4+ GB after a few days). Releasing it costs nothing.
+            self._mx.clear_cache()
             return self._fix(" ".join(p for p in parts if p))
         segments, _ = self._model.transcribe(
             audio,
