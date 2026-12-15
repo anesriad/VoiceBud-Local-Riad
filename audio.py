@@ -63,6 +63,7 @@ class Recorder:
     WATCH_INTERVAL = 1.0
     MAX_BACKOFF = 30.0    # cap between reopen attempts while the mic stays dead
     HANG_SECONDS = 10.0   # a CoreAudio call stuck this long = deadlock -> restart the process
+    MAX_OPEN_ERRORS = 3   # mic exists but won't open this many times in a row -> restart
 
     def __init__(self, sample_rate=16000, channels=1, preroll_ms=500, blocksize=320):
         self.sample_rate = sample_rate
@@ -81,6 +82,8 @@ class Recorder:
         self._last_cb = 0.0
         self._closed = False
         self._busy_since = None            # when the current CoreAudio call started
+        self._open_errors = 0              # consecutive failed opens while macOS reports a mic
+        self._started = time.monotonic()
         self._failures = 0                 # consecutive stalled reopens (for backoff)
         self._next_retry = 0.0
         self._got_audio = False            # a callback arrived since the last open
@@ -156,11 +159,25 @@ class Recorder:
                 if name != self._mic_name:
                     self._mic_name = name
                     _log(f"mic: {name}{' (bluetooth: opened only while recording)' if self._on_demand else ''}")
+                self._open_errors = 0
                 return True
             except Exception as e:
                 _log(f"could not open mic: {e}")
                 self._close_stream()
+                self._restart_if_audio_broken()
                 return False
+
+    def _restart_if_audio_broken(self):
+        """macOS reports a mic but this process can't open it ("Error querying device -1").
+        After days of device switches the process's audio state can go bad, and re-initing
+        PortAudio doesn't fix it, while a fresh process opens the same mic fine. So exit and
+        let launchd (KeepAlive) restart VoiceBud. The uptime guard prevents a restart loop
+        when the mic is really unusable."""
+        self._open_errors += 1
+        if (self._open_errors >= self.MAX_OPEN_ERRORS and self._device_id
+                and time.monotonic() - self._started > 60):
+            _log(f"mic failed to open {self._open_errors} times, restarting VoiceBud")
+            os._exit(75)
 
     def _healthy(self):
         s = self._stream
