@@ -155,6 +155,24 @@ Implement smart lists, smart paragraphs, self-corrections, and adapt the style t
 
 ---
 
+## Prompt 11 — test it, then tune the small model instead of using a bigger one
+
+```
+Test it yourself on 20 different examples of different lengths, styles and contexts, and give me the results in a table. Would my bigger local model be better without being too slow?
+```
+Then:
+```
+No 30B if it takes 21 GB of RAM. Keep the 4B but optimise it based on the tests and retest.
+```
+
+> What it found: the 30B MoE model (only ~3B active per token) was as fast and better (17/20 vs 13/20), but held 21 GB of RAM. Tuning the 4B instead got it to 19/20, effectively 20/20:
+> - The jargon vocabulary list in the cleanup prompt made the 4B garble ordinary words ("don't" -> "don-tp", "45" -> "4 5"). It was removed from the prompt; the code-level guard restores vocabulary words and any word the model splits up.
+> - The 4B ignored self-corrections however the rule was phrased (2/8). `corrections.py` now applies them in code before the LLM, only for explicit markers ("sorry", "I mean", "no wait", "scratch that") when it can tell exactly what is replaced; apologies like "sorry for the delay" are left alone.
+> - Code fixes for what the model does unreliably: stray line breaks are joined, 2-item lists go back into sentences, counted lists ("first... second...") are numbered, paragraphs over ~70 words are split at sentence ends.
+> - One worked example of a question passed through unanswered, and Ollama's context capped at 8K tokens: 3.9 GB instead of 7.5 GB, same speed (0.67s median cleanup).
+
+---
+
 ## Final result
 
 - Press `ctrl+shift` anywhere → waveform pill appears → speak (any length) → press again → clean, punctuated text with paragraphs lands at your cursor in ~2-3s.

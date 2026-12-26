@@ -6,6 +6,8 @@ import time
 
 import requests
 
+from corrections import apply_corrections
+
 
 class Cleaner:
     RECHECK_SECONDS = 30  # how long an Ollama availability check is trusted
@@ -21,6 +23,10 @@ class Cleaner:
         self.max_removed = float(cfg.get("max_removed", 0.35))
         self.styles = cfg.get("styles") or {}
         self.keep_alive = cfg.get("keep_alive", "30m")
+        # Ollama defaults to a 32K-token context, mostly empty KV cache (7.5 GB for the 4B
+        # model). Prompt + longest dictation + output fit in 8K: same speed, ~half the memory.
+        # Every request must send the same value, or Ollama reloads the model.
+        self.options = {"num_ctx": int(cfg.get("context_tokens", 8192))}
         self._available = None
         self._checked_at = 0.0
         if self.enabled:
@@ -55,7 +61,8 @@ class Cleaner:
             if self._ready():
                 try:
                     requests.post(f"{self.base_url}/api/generate",
-                                  json={"model": self.model, "prompt": "", "keep_alive": self.keep_alive},
+                                  json={"model": self.model, "prompt": "", "keep_alive": self.keep_alive,
+                                        "options": self.options},
                                   timeout=60)
                 except requests.RequestException:
                     pass
@@ -68,11 +75,9 @@ class Cleaner:
         return f"[Destination: {style}]"
 
     def _chat(self, text, temperature, category):
-        system = self.cfg.get("system_prompt", "")
-        if self.vocabulary:
-            system += ("\nThese names and terms are already spelled correctly. Never change, "
-                       "split or respell them: " + ", ".join(self.vocabulary) + ".")
-        messages = [{"role": "system", "content": system}]
+        # No vocabulary list in the prompt: 50+ jargon terms made the 4B model garble ordinary
+        # words ("don't" -> "don-tp"). restore_vocabulary() protects those spellings in code.
+        messages = [{"role": "system", "content": self.cfg.get("system_prompt", "")}]
         # Worked examples (small models copy examples better than they follow rules). They and
         # the system prompt are identical on every call, so Ollama reuses their cached prefix
         # and only the final message costs time: the destination goes there, not in the system.
@@ -90,13 +95,16 @@ class Cleaner:
                 "stream": False,
                 "think": False,  # disable reasoning mode (qwen3 etc.) — cleanup must be instant
                 "keep_alive": self.keep_alive,
-                "options": {"temperature": temperature},
+                "options": {**self.options, "temperature": temperature},
             },
             timeout=30,
         )
         return r.json().get("message", {}).get("content", "")
 
     def clean(self, text, category="default"):
+        # self-corrections first, in code (the 4B model mostly ignores them); everything below,
+        # including the rewording guard and the raw fallback, works on the corrected text
+        text = apply_corrections(text)
         # LATENCY RULE: short utterances skip the LLM entirely.
         if not self.enabled or not text or len(text.split()) < self.min_words:
             return text
@@ -106,6 +114,7 @@ class Cleaner:
             for temperature in (float(self.cfg.get("temperature", 0.1)), 0.0):
                 cleaned = normalize(self._chat(text, temperature, category), text)
                 cleaned = restore_vocabulary(text, cleaned, self.vocabulary)
+                cleaned = number_if_counted(text, cleaned)
                 added, removed = edit_stats(text, cleaned)
                 remark = "(" in cleaned and "(" not in text  # the model's own aside
                 if cleaned and added <= self.max_added and removed <= self.max_removed and not remark:
@@ -139,10 +148,9 @@ def edit_stats(raw, cleaned):
 
 
 def restore_vocabulary(raw, out, vocabulary):
-    """Put back vocabulary words the LLM respelled (e.g. "Ollama missing" -> "Olling missing")."""
+    """Put back words the LLM respelled or garbled: vocabulary terms ("Ollama" -> "Olling"),
+    and any word it split up ("Oll-ama", "45" -> "4 5", "don't" -> "don-tp")."""
     vocab = {w.lower() for term in vocabulary for w in _words(term)}
-    if not vocab:
-        return out
     raw_tokens = re.findall(r"[A-Za-z0-9']+", raw.replace("\u2019", "'"))
     out_matches = list(re.finditer(r"[A-Za-z0-9']+", out))
     sm = difflib.SequenceMatcher(None, [t.lower() for t in raw_tokens],
@@ -155,26 +163,90 @@ def restore_vocabulary(raw, out, vocabulary):
             for r, m in zip(raw_tokens[i1:i2], out_matches[j1:j2]):
                 if r.lower() in vocab:
                     fixes.append((m.start(), m.end(), r))
-        elif i2 - i1 == 1 and raw_tokens[i1].lower() in vocab:  # one word split up ("Oll-ama")
-            fixes.append((out_matches[j1].start(), out_matches[j2 - 1].end(), raw_tokens[i1]))
+        elif i2 - i1 == 1:  # one spoken word came out as several pieces
+            r, pieces = raw_tokens[i1], out_matches[j1:j2]
+            start, end = pieces[0].start(), pieces[-1].end()
+            joined = "".join(m.group() for m in pieces).lower()
+            garbled_contraction = "'" in r and "-" in out[start:end] and joined.startswith(r.lower().split("'")[0])
+            if r.lower() in vocab or joined == r.lower() or garbled_contraction:
+                fixes.append((start, end, r))
     for start, end, word in reversed(fixes):
         out = out[:start] + word + out[end:]
     return out
 
 
+_ITEM = re.compile(r"^(- |\d+\. )")
+
+
 def _unlist_pairs(out):
-    """A 2-item bullet list reads as forced: put the two items back into the paragraph above."""
+    """A 2-item list reads as forced: put the two items back into the paragraph above."""
     merged = []
     for block in out.split("\n\n"):
         lines = block.split("\n")
-        if len(lines) == 2 and all(line.startswith("- ") for line in lines):
-            items = " ".join(line[2:].strip() for line in lines)
+        if len(lines) == 2 and all(_ITEM.match(line) for line in lines):
+            items = " ".join(_ITEM.sub("", line).strip() for line in lines)
             if merged and not merged[-1].lstrip().startswith(("- ", "1.")):
                 merged[-1] = merged[-1].rstrip() + " " + items
                 continue
             block = items
         merged.append(block)
     return "\n\n".join(merged)
+
+
+_COUNTING = re.compile(r"\b(first(ly)?\b.*\bsecond(ly)?|step one|number one|one\b.*\btwo\b.*\bthree)\b",
+                       re.IGNORECASE | re.DOTALL)
+
+
+def number_if_counted(raw, out):
+    """The speaker counted ("first... second..."), so a bullet list should be numbered."""
+    if not _COUNTING.search(raw):
+        return out
+    blocks = []
+    for block in out.split("\n\n"):
+        lines = block.split("\n")
+        if len(lines) >= 3 and all(line.startswith("- ") for line in lines):
+            block = "\n".join(f"{n}. {line[2:]}" for n, line in enumerate(lines, 1))
+        blocks.append(block)
+    return "\n\n".join(blocks)
+
+
+def _join_soft_breaks(out):
+    """Single line breaks inside prose are noise from the model ("the fifteenth.\nSorry, ...").
+    Keep them only around list items and after a line ending in "," (greeting or sign-off,
+    as in "Best,\nAnas")."""
+    lines = out.split("\n")
+    result = [lines[0]] if lines else []
+    for line in lines[1:]:
+        prev = result[-1]
+        keep = (not line.strip() or not prev.strip() or _ITEM.match(line) or _ITEM.match(prev)
+                or prev.rstrip().endswith(","))
+        if keep:
+            result.append(line)
+        else:
+            result[-1] = prev.rstrip() + " " + line.strip()
+    return "\n".join(result)
+
+
+def _split_long_paragraphs(out, max_words=70, target=45):
+    """The 4B model sometimes returns a long dictation as one block. Split any prose paragraph
+    over max_words at sentence ends, into chunks of about target words."""
+    paras = []
+    for para in out.split("\n\n"):
+        if len(para.split()) <= max_words or "\n" in para:  # short, a list, or a greeting block
+            paras.append(para)
+            continue
+        sentences = re.split(r"(?<=[.!?])\s+", para)
+        chunk, words, total = [], 0, len(para.split())
+        for sent in sentences:
+            chunk.append(sent)
+            words += len(sent.split())
+            total -= len(sent.split())
+            if words >= target and total >= 20:  # don't leave a tiny last paragraph
+                paras.append(" ".join(chunk))
+                chunk, words = [], 0
+        if chunk:
+            paras.append(" ".join(chunk))
+    return "\n\n".join(paras)
 
 
 def normalize(out, raw):
@@ -191,6 +263,8 @@ def normalize(out, raw):
     # half-applied self-correction: "by Thursday, sorry, by Thursday" -> "by Thursday"
     out = re.sub(r"\b([\w']+(?: [\w']+){0,4}),? (?:sorry|actually|I mean|no),? \1\b", r"\1",
                  out, flags=re.IGNORECASE)
+    out = _join_soft_breaks(out)
     out = _unlist_pairs(out)
+    out = _split_long_paragraphs(out)
     out = "\n".join(line.rstrip() for line in out.splitlines())
     return re.sub(r"\n{3,}", "\n\n", out).strip()

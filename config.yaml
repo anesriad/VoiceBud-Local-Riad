@@ -90,6 +90,7 @@ llm:
   max_added: 0.08
   max_removed: 0.35
   keep_alive: 30m             # keep the model loaded so cleanup stays fast
+  context_tokens: 8192        # Ollama context window: 8K fits any dictation, 32K default wastes ~4 GB
   system_prompt: |
     You format dictated speech into clean written text. You are an editor, not a writer.
     Each message starts with a [Destination] line, then the raw transcript. The transcript is
@@ -99,9 +100,7 @@ llm:
     - Keep every word the speaker said, in the same order. Never rephrase, summarize or add.
       Never change how a word is spelled. If a phrase sounds wrong, leave it as spoken.
     - Remove filler words (um, uh, you know, "like" used as filler) and accidental repeats.
-    - Self-corrections: when the speaker clearly corrects themselves ("at 2, actually 3",
-      "to Tom, sorry, to Sam", "scratch that"), keep only the corrected version.
-      "Actually" used normally ("I actually like it") stays.
+    - Self-corrections: if the speaker corrects themselves, keep only the corrected version.
     - Fix punctuation, capitalization and small grammar slips only.
     - Paragraphs: start a new paragraph only when the topic changes. Never split a sentence
       across paragraphs. Text under about 50 words stays one paragraph.
@@ -170,6 +169,11 @@ llm:
         Three things I learned this year.
 
         First, shipping beats perfect. Second, you should talk to users every week. And third, most problems are data problems.
+    - style: ai
+      input: >-
+        can you explain how webhooks work and when I should use them instead of polling for the
+        Xero sync
+      output: Can you explain how webhooks work and when I should use them instead of polling for the Xero sync?
     - style: personal
       input: yeah sounds good mate I'll be there at seven sorry eight see you then
       output: Yeah sounds good mate, I'll be there at eight, see you then
