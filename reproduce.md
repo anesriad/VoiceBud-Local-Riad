@@ -74,7 +74,8 @@ Click into any text field (Notes, browser, Slack, anywhere):
 - **Speech model**: default is `stt.engine: mlx-whisper` with `mlx-community/whisper-large-v3-turbo` (Apple GPU, ~1s for a 30s dictation, robust to background noise). On slower Macs, set `stt.engine: faster-whisper` and `stt.model: small.en` (CPU).
 - **Your jargon**: add names and terms to `stt.vocabulary` (comes with ~57 data science / AI terms like RAG, pgvector, LangChain, Claude Code). Whisper only reads ~220 tokens of it, so skip words it already knows (Python, SQL) and put your most-used terms **last**. VoiceBud warns in the log if the list is too long.
 - **Words it keeps mishearing**: add `wrong: right` pairs under `stt.replacements` (e.g. `Alima: Ollama`).
-- **Formatting**: `llm.system_prompt` and the `example_input` / `example_output` pair control punctuation and paragraphs. Edit the example to change the style. If the LLM changes too many of your words (`llm.min_similarity`, default 0.8), VoiceBud pastes your raw transcript instead.
+- **Formatting**: `llm.system_prompt` plus the worked `llm.examples` control punctuation, paragraphs (at topic changes), smart lists (numbered when you count "first... second...", `- ` bullets for 3+ parallel items) and self-corrections ("at 2, actually 3" becomes "at 3"). Your words are never rephrased: if the output adds words you didn't say (`llm.max_added`) or drops too many (`llm.max_removed`), VoiceBud pastes your raw transcript instead.
+- **Style per destination**: VoiceBud checks which app (and, in browsers, which site from the window title) is in front when you press the hotkey, and picks a style: `email`, `work`, `personal`, `social` (LinkedIn/X: never lists), `ai`, `notes`. Map your own apps and sites under `context.apps` / `context.titles`, and tune each style in `llm.styles`. The log shows `where: <app> | <title> -> <style>` for every dictation.
 
 ## Microphones
 

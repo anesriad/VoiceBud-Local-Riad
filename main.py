@@ -20,6 +20,7 @@ import yaml
 import inject
 from audio import Recorder
 from cleanup import Cleaner
+from context import ContextProbe
 from hotkey import PushToTalk
 from transcribe import Transcriber
 
@@ -123,25 +124,30 @@ def main():
 
     threading.Thread(target=worker, daemon=True).start()
 
+    probe = {"now": None}
+
     def on_press():
+        probe["now"] = ContextProbe(cfg.get("context"))  # the app in front now gets the text
         AppHelper.callAfter(overlay.show)
         jobs.put(rec.start)
 
-    def process(audio):
+    def process(audio, ctx):
         t0 = time.time()
         save_last_recording(audio, cfg["audio"]["sample_rate"])
         raw = stt.transcribe(audio)
         if not raw:
             print("(no speech detected)")
             return
+        category = ctx.result() if ctx else "default"
         print(f'  raw: "{raw}"')
-        text = cleaner.clean(raw)
+        print(f'  where: {ctx.app if ctx else "?"} | {(ctx.title if ctx else "")[:60]!r} -> {category}')
+        text = cleaner.clean(raw, category)
         inject.inject(text, cfg["inject"])
         print(f'→ "{text}"  ({time.time() - t0:.2f}s)')
 
     def finish():
         audio = rec.stop()
-        threading.Thread(target=process, args=(audio,), daemon=True).start()
+        threading.Thread(target=process, args=(audio, probe["now"]), daemon=True).start()
 
     def on_release():
         AppHelper.callAfter(overlay.hide)

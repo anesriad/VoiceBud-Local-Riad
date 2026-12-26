@@ -141,6 +141,20 @@ I keep getting glitches at the end of longer transcriptions: after transcribing 
 
 ---
 
+## Prompt 10 — smart lists, paragraphs, self-corrections and a style per app
+
+```
+Browse the internet and look into Wispr Flow and Aqua Voice: what makes their output cleaner than VoiceBud's? Is it the local model or the prompt? I don't want my words changed or anything that looks AI-written on LinkedIn or X, just better structure: lists when I'm listing, numbered when I'm numbering, smart paragraphs.
+```
+Then, after the research:
+```
+Implement smart lists, smart paragraphs, self-corrections, and adapt the style to where I'm dictating: an email, a DM, a message to a friend, a brainstorm. Use "- " for bullets, normal punctuation unless it's very informal, no lists on LinkedIn. Keep latency as it is. Plan it first.
+```
+
+> What it found: their polish is structure, not rewording (Wispr: "Flow doesn't change your grammar, word choice, or phrasing"). VoiceBud's prompt literally banned bullet points. The fix: `context.py` reads the frontmost app and browser window title on hotkey press (in the background, zero latency) and maps it to a style; the prompt gains list, topic-paragraph and self-correction rules plus 5 worked examples, one per style. The examples and system prompt are identical on every call, so Ollama reuses their cached prefix and cleanup stays ~1s median. The rewording guard now measures words *added* (rewording or answering) separately from words *removed* (fillers, list markers, corrections), and rejects any parenthetical aside the model invents. A few things the 4B model does unreliably are fixed in code: half-applied corrections ("Thursday, sorry, Thursday") and forced 2-item bullet lists.
+
+---
+
 ## Final result
 
 - Press `ctrl+shift` anywhere → waveform pill appears → speak (any length) → press again → clean, punctuated text with paragraphs lands at your cursor in ~2-3s.

@@ -17,7 +17,9 @@ class Cleaner:
         self.model = cfg["model"]
         self.base_url = cfg.get("base_url", "http://localhost:11434").rstrip("/")
         self.min_words = int(cfg.get("min_words_for_cleanup", 10))
-        self.min_similarity = float(cfg.get("min_similarity", 0.8))
+        self.max_added = float(cfg.get("max_added", 0.12))
+        self.max_removed = float(cfg.get("max_removed", 0.35))
+        self.styles = cfg.get("styles") or {}
         self.keep_alive = cfg.get("keep_alive", "30m")
         self._available = None
         self._checked_at = 0.0
@@ -61,19 +63,25 @@ class Cleaner:
             time.sleep(30)
 
     # --- cleanup ---
-    def _chat(self, text, temperature):
+    def _destination(self, category):
+        style = self.styles.get(category) or self.styles.get("default", "general text.")
+        return f"[Destination: {style}]"
+
+    def _chat(self, text, temperature, category):
         system = self.cfg.get("system_prompt", "")
         if self.vocabulary:
             system += ("\nThese names and terms are already spelled correctly. Never change, "
                        "split or respell them: " + ", ".join(self.vocabulary) + ".")
         messages = [{"role": "system", "content": system}]
-        if self.cfg.get("example_input") and self.cfg.get("example_output"):
-            # one worked example: small models copy the format much better than they follow rules
+        # Worked examples (small models copy examples better than they follow rules). They and
+        # the system prompt are identical on every call, so Ollama reuses their cached prefix
+        # and only the final message costs time: the destination goes there, not in the system.
+        for ex in self.cfg.get("examples") or []:
             messages += [
-                {"role": "user", "content": self.cfg["example_input"].strip()},
-                {"role": "assistant", "content": self.cfg["example_output"].strip()},
+                {"role": "user", "content": f"{self._destination(ex['style'])}\n{ex['input'].strip()}"},
+                {"role": "assistant", "content": ex["output"].strip()},
             ]
-        messages.append({"role": "user", "content": text})
+        messages.append({"role": "user", "content": f"{self._destination(category)}\n{text}"})
         r = requests.post(
             f"{self.base_url}/api/chat",
             json={
@@ -88,7 +96,7 @@ class Cleaner:
         )
         return r.json().get("message", {}).get("content", "")
 
-    def clean(self, text):
+    def clean(self, text, category="default"):
         # LATENCY RULE: short utterances skip the LLM entirely.
         if not self.enabled or not text or len(text.split()) < self.min_words:
             return text
@@ -96,12 +104,13 @@ class Cleaner:
             return text
         try:
             for temperature in (float(self.cfg.get("temperature", 0.1)), 0.0):
-                cleaned = normalize(self._chat(text, temperature), text)
+                cleaned = normalize(self._chat(text, temperature, category), text)
                 cleaned = restore_vocabulary(text, cleaned, self.vocabulary)
-                ratio = similarity(text, cleaned)
-                if cleaned and ratio >= self.min_similarity:
+                added, removed = edit_stats(text, cleaned)
+                remark = "(" in cleaned and "(" not in text  # the model's own aside
+                if cleaned and added <= self.max_added and removed <= self.max_removed and not remark:
                     return cleaned
-                print(f"Cleanup changed too many words (similarity {ratio:.2f}) — retrying.")
+                print(f"Cleanup changed too many words (added {added:.0%}, removed {removed:.0%}) — retrying.")
             print("Cleanup kept rewording; using raw transcript.")
             return text
         except requests.RequestException as e:
@@ -114,9 +123,19 @@ def _words(s):
     return re.findall(r"[a-z0-9']+", s.lower().replace("’", "'"))
 
 
-def similarity(raw, cleaned):
-    """Word-level similarity (0-1). Filler removal and punctuation barely move it; rewording does."""
-    return difflib.SequenceMatcher(None, _words(raw), _words(cleaned), autojunk=False).ratio()
+def edit_stats(raw, cleaned):
+    """(added, removed) word shares. Added = output words the speaker never said, which is how
+    rewording or answering the transcript shows up. Removed = spoken words dropped, which is
+    expected for fillers, list markers ("first", "second") and self-corrections."""
+    cleaned = re.sub(r"^[ \t]*(\d+\.|-)[ \t]+", "", cleaned, flags=re.M)  # list markers aren't words
+    a, b = _words(raw), _words(cleaned)
+    added = removed = 0
+    for op, i1, i2, j1, j2 in difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes():
+        if op in ("replace", "insert"):
+            added += j2 - j1
+        if op in ("replace", "delete"):
+            removed += i2 - i1
+    return added / max(1, len(b)), removed / max(1, len(a))
 
 
 def restore_vocabulary(raw, out, vocabulary):
@@ -143,6 +162,21 @@ def restore_vocabulary(raw, out, vocabulary):
     return out
 
 
+def _unlist_pairs(out):
+    """A 2-item bullet list reads as forced: put the two items back into the paragraph above."""
+    merged = []
+    for block in out.split("\n\n"):
+        lines = block.split("\n")
+        if len(lines) == 2 and all(line.startswith("- ") for line in lines):
+            items = " ".join(line[2:].strip() for line in lines)
+            if merged and not merged[-1].lstrip().startswith(("- ", "1.")):
+                merged[-1] = merged[-1].rstrip() + " " + items
+                continue
+            block = items
+        merged.append(block)
+    return "\n\n".join(merged)
+
+
 def normalize(out, raw):
     """Strip LLM typography habits so the text reads like the speaker typed it."""
     out = out.strip()
@@ -152,5 +186,11 @@ def normalize(out, raw):
     out = re.sub(r"(\d)\s*[–—]\s*(\d)", r"\1-\2", out)  # 30–300 -> 30-300
     out = re.sub(r"\s*[–—]\s*", ", ", out)                 # em/en dash -> comma
     out = re.sub(r",\s*([,.!?;:])", r"\1", out)                      # ", ." -> "."
+    out = re.sub(r"^[ \t]*[*\u2022][ \t]+", "- ", out, flags=re.M)    # "* " / "• " -> "- "
+    out = out.replace("**", "")                                      # no markdown bold
+    # half-applied self-correction: "by Thursday, sorry, by Thursday" -> "by Thursday"
+    out = re.sub(r"\b([\w']+(?: [\w']+){0,4}),? (?:sorry|actually|I mean|no),? \1\b", r"\1",
+                 out, flags=re.IGNORECASE)
+    out = _unlist_pairs(out)
     out = "\n".join(line.rstrip() for line in out.splitlines())
     return re.sub(r"\n{3,}", "\n\n", out).strip()
